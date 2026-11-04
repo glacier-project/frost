@@ -46,18 +46,21 @@ class LFormatter(logging.Formatter):
             self, 
             lf_logical_elapsed,
             time_precision: TimePrecision = TimePrecision.NSECS,
-            fmt: str = "%(logical_time)s | %(levelname)s | %(name)s | %(message)s"
+            fmt: str = "%(logical_time)s | %(physical_time)s | %(levelname)s | %(name)s | %(message)s",
+            lf_physical_elapsed=None,
             ) -> None:
         """
         Initialize a log formatter that prefixes records with Lingua Franca elapsed time and colors.
 
         Args:
-            lf_logical_elapsed (Callable[[], int]): Returns the elapsed LF time in nanoseconds.
+            lf_logical_elapsed (Callable[[], int]): Returns the elapsed LF logical time in nanoseconds.
             time_precision (TimePrecision): Unit in which the time is displayed.
-            fmt (str): Log format string, including the logical_time field.
+            fmt (str): Log format string, including the logical_time and physical_time fields.
+            lf_physical_elapsed (Callable[[], int] | None): Returns the elapsed physical time in nanoseconds.
         """
         super().__init__(fmt)
         self._lf_logical_elapsed = lf_logical_elapsed
+        self._lf_physical_elapsed = lf_physical_elapsed
         self._time_precision = time_precision
         self._unit = TIME_UNITS[time_precision]
         self._levelname_color = {
@@ -97,7 +100,10 @@ class LFormatter(logging.Formatter):
             record (logging.LogRecord): Record to format.
         """
         logical_time = self._lf_logical_elapsed()
-        record.logical_time = f"{convert_time_float(logical_time, TimePrecision.NSECS, self._time_precision):<20} ({self._unit})"
+        record.logical_time = f"L {convert_time_float(logical_time, TimePrecision.NSECS, self._time_precision):<14} ({self._unit})"
+        physical_time = self._lf_physical_elapsed() if self._lf_physical_elapsed else None
+        record.physical_time = "" if physical_time is None else \
+            f"P {convert_time_float(physical_time, TimePrecision.NSECS, self._time_precision):<14} ({self._unit})"
         record.levelname = '{:<10}'.format(record.levelname)
         
         colors = self.get_col_name(record.name)

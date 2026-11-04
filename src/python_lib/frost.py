@@ -62,7 +62,7 @@ LOGGING_LEVEL = FROST_CONFIG["logging_level"].upper()
 
 # setup logging
 handler = logging.StreamHandler()
-handler.setFormatter(LFormatter(base_module.time.physical_elapsed, TIME_PRECISION))
+handler.setFormatter(LFormatter(base_module.time.logical_elapsed, TIME_PRECISION, lf_physical_elapsed=base_module.time.physical_elapsed))
 logger = logging.getLogger()
 logger.setLevel(LOGGING_LEVEL)
 # Add the handler only if it hasn't been added yet
