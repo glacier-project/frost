@@ -3,7 +3,12 @@ from time_utils import TimePrecision, convert_time_float
 
 reset_col = '\x1b[0m'
 max_name_l = 10
-max_lt_l = 20
+
+TIME_UNITS = {
+    TimePrecision.WEEKS: 'weeks', TimePrecision.DAYS: 'days', TimePrecision.HOURS: 'hours',
+    TimePrecision.MINUTES: 'min', TimePrecision.SECS: 's', TimePrecision.MSECS: 'ms',
+    TimePrecision.USECS: 'us', TimePrecision.NSECS: 'ns',
+}
 
 color_list = [
     ('\x1b[37m', '\x1b[48;5;23m'),
@@ -35,28 +40,29 @@ color_list = [
     ('\x1b[30m', '\x1b[48;5;195m'),
 ]
 
-def get_logger_instance(parent_reactor: str, reactor_name: str):
-    global max_name_l
-    logger_name = parent_reactor
-    if logger_name:
-        logger_name += "."
-    logger_name += reactor_name
-    if len(logger_name) > max_name_l:
-        max_name_l = len(logger_name)
-    return logging.getLogger(logger_name)
-
 class LFormatter(logging.Formatter):
 
     def __init__(
             self, 
             lf_logical_elapsed,
             time_precision: TimePrecision = TimePrecision.NSECS,
-            fmt: str = "%(logical_time)s | %(levelname)s | %(name)s | %(message)s"
+            fmt: str = "%(logical_time)s | %(physical_time)s | %(levelname)s | %(name)s | %(message)s",
+            lf_physical_elapsed=None,
             ) -> None:
+        """
+        Initialize a log formatter that prefixes records with Lingua Franca elapsed time and colors.
+
+        Args:
+            lf_logical_elapsed (Callable[[], int]): Returns the elapsed LF logical time in nanoseconds.
+            time_precision (TimePrecision): Unit in which the time is displayed.
+            fmt (str): Log format string, including the logical_time and physical_time fields.
+            lf_physical_elapsed (Callable[[], int] | None): Returns the elapsed physical time in nanoseconds.
+        """
         super().__init__(fmt)
         self._lf_logical_elapsed = lf_logical_elapsed
+        self._lf_physical_elapsed = lf_physical_elapsed
         self._time_precision = time_precision
-        self._unit = self.time_unit(time_precision)
+        self._unit = TIME_UNITS[time_precision]
         self._levelname_color = {
             logging.DEBUG: '\x1b[38;21m',
             logging.INFO: '\x1b[38;5;39m',
@@ -65,20 +71,20 @@ class LFormatter(logging.Formatter):
             logging.CRITICAL: '\x1b[31;1m'
         }
         self._formatters = {
-            logging.DEBUG: logging.Formatter(self._levelname_color[logging.DEBUG] + fmt + reset_col),
-            logging.INFO: logging.Formatter(self._levelname_color[logging.INFO] + fmt + reset_col),
-            logging.WARNING: logging.Formatter(self._levelname_color[logging.WARNING] + fmt + reset_col),
-            logging.ERROR: logging.Formatter(self._levelname_color[logging.ERROR] + fmt + reset_col),
-            logging.CRITICAL: logging.Formatter(self._levelname_color[logging.CRITICAL] + fmt + reset_col)
+            level: logging.Formatter(color + fmt + reset_col)
+            for level, color in self._levelname_color.items()
         }
         self._name_color_dict = {}
         self._name_col_idx = 0
-        # import random
-        # random.seed(404)
         self._color_list = color_list
-        # random.shuffle(self._color_list)
 
     def get_col_name(self, name):
+        """
+        Return the (foreground, background) color pair for a logger name, assigning the next one round-robin on first use.
+
+        Args:
+            name (str): Logger name.
+        """
         if name not in self._name_color_dict:
             colors = self._color_list[self._name_col_idx]
             self._name_col_idx += 1
@@ -87,9 +93,17 @@ class LFormatter(logging.Formatter):
         return self._name_color_dict[name]
 
     def format(self, record):
-        global max_name_l
+        """
+        Format a record with elapsed time, padded level name and colored logger name.
+
+        Args:
+            record (logging.LogRecord): Record to format.
+        """
         logical_time = self._lf_logical_elapsed()
-        record.logical_time = f"{convert_time_float(logical_time, TimePrecision.NSECS, self._time_precision):<20} ({self._unit})"
+        record.logical_time = f"L {convert_time_float(logical_time, TimePrecision.NSECS, self._time_precision):<14} ({self._unit})"
+        physical_time = self._lf_physical_elapsed() if self._lf_physical_elapsed else None
+        record.physical_time = "" if physical_time is None else \
+            f"P {convert_time_float(physical_time, TimePrecision.NSECS, self._time_precision):<14} ({self._unit})"
         record.levelname = '{:<10}'.format(record.levelname)
         
         colors = self.get_col_name(record.name)
@@ -97,24 +111,3 @@ class LFormatter(logging.Formatter):
 
         log_fmt = self._formatters[record.levelno]
         return log_fmt.format(record)
-    
-    def time_unit(self, ltf: TimePrecision) -> str:
-        '''
-        Get the time unit string for the given time unit.
-        '''
-        if ltf == TimePrecision.WEEKS:
-            return 'weeks'
-        if ltf == TimePrecision.DAYS:
-            return 'days'
-        if ltf == TimePrecision.HOURS:
-            return 'hours'
-        if ltf == TimePrecision.MINUTES:
-            return 'min'
-        if ltf == TimePrecision.SECS:
-            return 's'
-        if ltf == TimePrecision.MSECS:
-            return 'ms'
-        if ltf == TimePrecision.USECS:
-            return 'us'
-        if ltf == TimePrecision.NSECS:
-            return 'ns'

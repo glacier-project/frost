@@ -28,19 +28,27 @@ from machine_data_model.nodes.variable_node import NumericalVariableNode, String
 from machine_data_model.nodes.folder_node import FolderNode
 from machine_data_model.utils.timestamp import set_timestamp_provider
 from machine_data_model.nodes.subscription.variable_subscription import VariableSubscription, DataChangeSubscription, RangeSubscription
-from simulation_message import SimulationMessageBuilder
-from simulation_message import SimulationMessage
-from simulation_message_handler import SimulationMessageHandler
-from operation import Operation
-from orchestrator import OrchestratorStepper
-from fmpy import read_model_description, extract
-from fmpy.fmi3 import FMU3Slave
 
-# load configuration file
-FROST_CONFIG = os.environ.get("FROST_CONFIG", "resources/frost_config.yml")
+def _program_config():
+    '''Return the YAML in resources/, resources/config/ or config/ named after the program, else resources/frost_config.yml.
+
+    Names match without underscores and case: program FmuGroup loads resources/fmu_group.yml.
+    '''
+    program = os.path.splitext(os.path.basename(sys.argv[0]))[0].lower()
+    for folder in ("resources", os.path.join("resources", "config"), "config"):
+        if not os.path.isdir(folder):
+            continue
+        for file in sorted(os.listdir(folder)):
+            name, extension = os.path.splitext(file)
+            if extension == ".yml" and name.replace("_", "").lower() == program:
+                return os.path.join(folder, file)
+    return "resources/frost_config.yml"
+
+# load configuration file: FROST_CONFIG, else the one named after the program
+FROST_CONFIG = os.environ.get("FROST_CONFIG") or _program_config()
 
 # if the file does not exist, use a default configuration
-if not os.path.exists(FROST_CONFIG) or not os.path.isfile(FROST_CONFIG):
+if not os.path.isfile(FROST_CONFIG):
     FROST_CONFIG = {
         "time_precision": "NSECS",
         "logging_level": "WARNING"
@@ -54,7 +62,7 @@ LOGGING_LEVEL = FROST_CONFIG["logging_level"].upper()
 
 # setup logging
 handler = logging.StreamHandler()
-handler.setFormatter(LFormatter(base_module.time.physical_elapsed, TIME_PRECISION))
+handler.setFormatter(LFormatter(base_module.time.logical_elapsed, TIME_PRECISION, lf_physical_elapsed=base_module.time.physical_elapsed))
 logger = logging.getLogger()
 logger.setLevel(LOGGING_LEVEL)
 # Add the handler only if it hasn't been added yet
@@ -66,12 +74,12 @@ timestamp_ns = time.time_ns()
 set_timestamp_provider(lambda: timestamp_ns + base_module.time.physical_elapsed())
 
 def is_target_valid(message: tuple[int, FrostMessage], target: str) -> bool:
-    """Check if the target of the message matches the given target.
+    """
+    Check whether a message is addressed to the given target; used as a reactor message filter.
+
     Args:
-        message (tuple[int, FrostMessage]): The message to check.
-        target (str): The target to compare against.
-    Returns:
-        bool: True if the target matches, False otherwise.
+        message (tuple[int, FrostMessage]): Received message; element 1 is the FrostMessage.
+        target (str): Reactor name to compare against.
     """
     message_target = message[1].target
     return message_target == target

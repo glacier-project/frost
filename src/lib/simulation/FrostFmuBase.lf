@@ -1,0 +1,248 @@
+target Python{
+    files: [
+        "../../python_lib/simulation/fmi/fmi2.py",
+        "../../python_lib/simulation/fmi/fmi3.py",
+        "../../python_lib/simulation/fmi/loader.py",
+    ],
+}
+
+import FrostHostBase from "FrostHostBase.lf"
+
+reactor FrostFmuBase(
+    start_values = {={}=},
+    time_scale = 1.0
+) extends FrostHostBase{
+    '''Drive FMUs with LF logical time: the time loop of FrostFmu.
+
+    The model commits at every tag k * step_size, and at every time event it
+    announces. The first commit, at 0, comes one microstep after startup, so
+    every startup reaction, the extension's too, runs before it. A model that can roll back then runs ahead to the next tag, and
+    an early return makes the internal event the next tag; any other model
+    steps to each tag when LF gets there.
+
+    To change an input at the current tag, from a reaction that declares
+    tick: set fmu_inputs, then call _set_trigger(), _set_inputs(), _commit()
+    and _resume(tick). A model that can roll back then runs ahead again with
+    the new input.
+
+    Extension: implement the FrostHostBase hooks, and in _build_model() set
+    step_size, start_time, fmu_ns, fmu_inputs and can_rollback. The model
+    must expose next_event_time (model time of its next time event, or None)
+    and catch_up() (bring what did not run ahead to the tag, return False once
+    it stops). _do_step() and _rollback() keep fmu_ns where the model sits.
+
+    Args:
+        start_values (dict):
+            Values written in Initialization Mode, keyed by variable name.
+        time_scale (float):
+            Model seconds per logical second.
+
+    Attributes:
+        step_size, start_time, tolerance (float | None):
+            Model time between two tags and at LF time 0, and the relative
+            tolerance; from the FMU unless set in YAML.
+        stop_time (float | None):
+            Model time of the last tag; None to run until LF stops.
+        fmu_ns (int):
+            Logical tag, in ns, the model sits on. Exact after a full step;
+            rounded to the ns from the model time only after an early return.
+        fmu_inputs (dict[str, Any]):
+            Input name -> value; None keeps the value of the model.
+        fmu_outputs (list[str]):
+            Output names.
+        can_rollback (bool):
+            Whether _rollback() can undo a _do_step(), so the model may run
+            ahead of LF.
+        saved_ns, saved_inputs:
+            fmu_ns and fmu_inputs before the last _do_step(), for _rollback().
+        step_ns (int):
+            Logical time between two tags, in ns.
+        stop_ns (int | None):
+            Last tag, in ns, from stop_time; None to run until LF stops.
+        running (bool):
+            False once the model terminated or discarded a step.
+
+    '''
+    state step_size
+    state start_time
+    state stop_time
+    state tolerance
+    state fmu_ns
+    state fmu_inputs
+    state fmu_outputs
+    state can_rollback
+    state saved_ns
+    state saved_inputs
+    state step_ns
+    state stop_ns
+    state running = True
+
+    logical action tick
+
+    method _step_to(goal_ns){=
+        '''Step the model until it reaches goal_ns, or stops.
+
+        An early return before goal_ns only splits the step: LF has already
+        reached goal_ns, so the event cannot get a tag of its own. The model
+        keeps the inputs it already has. Then model.catch_up() brings the rest
+        of the model to goal_ns.
+
+        Args:
+            goal_ns (int):
+                Tag, in ns, not later than now.
+
+        '''
+        stalls = 0
+        while self.running and self.fmu_ns < goal_ns:
+            before = self.fmu_ns
+            self.running = self._do_step(goal_ns)
+            stalls = stalls + 1 if self.fmu_ns == before else 0
+            if stalls > 3:
+                raise RuntimeError(
+                    f"{self.name} makes no progress past {self.fmu_ns} ns"
+                )
+        self.running = self.model.catch_up() and self.running
+    =}
+
+    method _schedule_next(tick, now){=
+        '''Schedule the tag after now; with rollback, run ahead to it first.
+
+        The next tag is the next step tag, or the next time event of the model
+        when it comes first. The model must sit on now. With rollback it
+        simulates towards that tag with fmu_inputs, and the tag is where it
+        stops: that tag, or an internal event on an early return.
+
+        Args:
+            tick (logical action):
+                Scheduled for the next tag.
+            now (int):
+                Current tag in ns.
+
+        '''
+        next_ns = (now // self.step_ns + 1) * self.step_ns
+        if self.model.next_event_time is not None:
+            event_ns = round(
+                (self.model.next_event_time - self.start_time)
+                / self.time_scale
+                * 1e9
+            )
+            if now < event_ns < next_ns:
+                next_ns = event_ns
+        if not self.running or (
+            self.stop_ns is not None and next_ns > self.stop_ns
+        ):
+            return
+        if not self.can_rollback:
+            tick.schedule(next_ns - now)
+            return
+        self._set_inputs()
+        stalls = 0
+        while self.running and self.fmu_ns <= now:
+            self.running = self._do_step(next_ns)
+            stalls += 1
+            if stalls > 3:
+                raise RuntimeError(
+                    f"{self.name} makes no progress past {now} ns"
+                )
+        if self.fmu_ns > now:
+            tick.schedule(self.fmu_ns - now)
+    =}
+
+    method _advance(tick){=
+        '''Bring the model to the current tag, commit it, schedule the next.
+
+        A tick the model has already passed is stale: a trigger rolled the model
+        back and the run ahead that followed stopped elsewhere.
+
+        Args:
+            tick (logical action):
+                Scheduled for the next tag.
+
+        '''
+        now = lf.time.logical_elapsed()
+        if self.fmu_ns > now:
+            return
+        if self.fmu_ns < now:
+            self._set_inputs()
+        self._step_to(now)
+        self._commit()
+        self._schedule_next(tick, now)
+    =}
+
+    // @override
+    method _set_trigger(){=
+        '''Bring the model to the current tag with the inputs it had before.
+
+        A run-ahead model is rolled back and replayed; a model on an earlier tag
+        steps forward. fmu_inputs keeps the values the caller set, for
+        _set_inputs() to apply at the current tag.
+
+        Returns:
+            bool:
+                True once the model sits on the current tag; False when it ran
+                ahead and cannot roll back.
+
+        '''
+        now = lf.time.logical_elapsed()
+        pending = dict(self.fmu_inputs)
+        if self.fmu_ns > now and self._rollback():
+            self._set_inputs()
+        on_time = self.fmu_ns <= now
+        if on_time:
+            self._step_to(now)
+        self.fmu_inputs = pending
+        return on_time
+    =}
+
+    method _resume(tick){=
+        '''Run ahead again after a trigger, with the inputs just applied.
+
+        Call it after _set_trigger(), _set_inputs() and _commit(), from the
+        same reaction, which must declare tick. Without rollback the model never
+        runs ahead and the tick already scheduled stays.
+
+        Args:
+            tick (logical action):
+                Scheduled for the tag where the run ahead stops.
+
+        '''
+        if self.can_rollback:
+            self._schedule_next(tick, lf.time.logical_elapsed())
+    =}
+
+    // @label _start_model
+    reaction(startup) -> tick{=
+        '''Schedule the commit of the initial state.
+
+        One microstep later, not here: the startup reactions of the extension
+        run after this one, and _commit() may rely on them.
+        '''
+        if not self.step_size:
+            raise ValueError(
+                f"{self.name} has no step size; set step_size in YAML or "
+                "in the model, for an FMU its DefaultExperiment stepSize"
+            )
+        self.step_ns = round(self.step_size / self.time_scale * 1e9)
+        if self.stop_time is not None:
+            self.stop_ns = round(
+                (self.stop_time - self.start_time) / self.time_scale * 1e9
+            )
+        tick.schedule(0)
+    =}
+
+    // @label _step_model
+    reaction(tick) -> tick{=
+        '''Commit the tag LF has reached and schedule the next one.'''
+        self._advance(tick)
+    =}
+
+    // @label _shutdown_model
+    reaction(shutdown){=
+        '''Close the model at the final tag.
+
+        LF runs it before the shutdown reactions of the extension, which then
+        find model None: read final values in _commit() instead.
+        '''
+        self._shutdown()
+    =}
+}
