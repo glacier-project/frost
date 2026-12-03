@@ -1,0 +1,14 @@
+time,north,south,east,west
+0.000000,red,red,red,red
+2.000000,green,green,red,red
+12.000000,yellow,yellow,red,red
+15.000000,red,red,red,red
+17.000000,red,red,green,green
+27.000000,red,red,yellow,yellow
+30.000000,red,red,red,red
+32.000000,green,green,red,red
+42.000000,yellow,yellow,red,red
+45.000000,red,red,red,red
+47.000000,red,red,green,green
+57.000000,red,red,yellow,yellow
+60.000000,red,red,red,red

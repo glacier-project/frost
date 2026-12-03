@@ -173,4 +173,5 @@ bin/
 pkgs/
 lf-packages/
 *.csv
+!test/resources/reference/*.csv
 *.tex
