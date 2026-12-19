@@ -1,0 +1,131 @@
+target Python{
+    fast: true,
+    timeout: 60 sec
+}
+
+import FrostScheduler from "../../src/lib/scheduler/FrostScheduler.lf"
+import FrostLink from "../../src/lib/FrostLink.lf"
+import FrostReactor from "../../src/lib/FrostReactor.lf"
+import FrostFmuNode from "../../src/lib/simulation/FrostFmuNode.lf"
+
+preamble{=
+    from frost import *
+    from frost_planner.core.base import TaskStatus
+    from frost_planner.generator.instance_generator import load_instance_from_json
+    from frost_planner.solver.dummy_solver import DummySolver
+    from frost_planner.executor.static_executor import StaticExecutor
+
+    # Floor of each task, as in the StartTask<n> composites of the machine data models.
+    TASK_FLOOR = {"StartTask1": 4, "StartTask2": 2, "StartTask3": 0}
+    # Elevator5: 3 m floors at 1 m/s, doors open 3 s.
+    SECONDS_PER_FLOOR = 3.0
+    DOOR_TIME = 3.0
+    # One FMU step (0.1 s) to show the doors closed, one update_interval (100 ms) on the machine to
+    # notify Busy and one on the scheduler to send the COMPLETED of its composite.
+    SLACK = 0.5
+=}
+
+# A task lasts as long as the FMU keeps the machine busy, not its processing_time in the
+# scheduling instance: travel from the floor of the previous task on that machine, plus the doors.
+# Times are taken here in ns: FrostScheduler stores start_time and end_time floored to the second.
+reactor Scheduler extends FrostScheduler{
+    state started = {=[]=}  # [scheduled task, start ns, end ns]
+
+    reaction(start_tasks){=
+        now = lf.time.logical_elapsed()
+        self.started.extend([task, now, None] for task, _ in start_tasks.value)
+    =}
+
+    reaction(response_messages){=
+        active = [id(task) for task in self._active_tasks.values()]
+        for row in self.started:
+            if row[2] is None and id(row[0]) not in active:
+                row[2] = lf.time.logical_elapsed()
+    =}
+
+    reaction(shutdown){=
+        tasks = [task for job in self.scheduling_instance.jobs for task in job.tasks]
+        assert all(task.status == TaskStatus.COMPLETED for task in tasks), "Not all tasks were completed"
+        assert len(self.started) == len(tasks), f"{len(self.started)} tasks started, {len(tasks)} expected"
+
+        floors = {}
+        for task, start_ns, end_ns in sorted(self.started, key=lambda row: row[1]):
+            machine, name = task.machine.name, task.task.name
+            start = floors.get(machine, 0)
+            floors[machine] = TASK_FLOOR[name]
+            minimum = abs(TASK_FLOOR[name] - start) * SECONDS_PER_FLOOR + DOOR_TIME
+            took = (end_ns - start_ns) / 1e9
+            self.logger.info(f"{name} on {machine}: floor {start} -> {TASK_FLOOR[name]}, took {took:.3f} s, minimum {minimum:.1f} s")
+            assert minimum - 1e-9 <= took <= minimum + SLACK, \
+                f"{name} on {machine} took {took:.3f} s, expected [{minimum}, {minimum + SLACK}] s"
+    =}
+}
+
+# Elevator5 (no rollback) behind GoToFloor: the scheduler invokes StartTask<n> through the link,
+# the composite calls GoToFloor, which presses the button; Busy follows the FMU outputs.
+reactor Machine extends FrostReactor, FrostFmuNode{
+    state pressed = {=None=}
+    state calls = {=[]=}
+    state rejected = {=[]=}
+
+    method go_to_floor(floor){=
+        node = self.data_model.get_node
+        if node("/Machine/Busy").read() or self.pressed is not None:
+            self.rejected.append((lf.time.logical_elapsed(), floor))
+            return False
+        self.calls.append((node("/Machine/Floor").read(), int(floor)))
+        button = f"call_{int(floor)}"
+        self.fmu_inputs[button] = True
+        self.input_written = True
+        self.pressed = (button, lf.time.logical_elapsed())
+        return True
+    =}
+
+    reaction(startup){=
+        self.data_model.get_node("/Machine/GoToFloor").callback = self.go_to_floor
+    =}
+
+    reaction(request_messages) -> tick{=
+        self._external_trigger(tick)
+    =}
+
+    method _bind_inputs(){=
+        pass
+    =}
+
+    method _commit(){=
+        values = self._get_outputs()
+        node = self.data_model.get_node
+        # Write on change only: every write notifies the subscribers, and a Busy = False
+        # repeated while the button is still unread would end the task too early.
+        busy = bool(values["moving"] or values["door_open"])
+        if busy != node("/Machine/Busy").read():
+            node("/Machine/Busy").write(busy)
+        floor = int(values["current_floor"])
+        if floor >= 0 and floor != node("/Machine/Floor").read():
+            node("/Machine/Floor").write(floor)
+        # Calls react to the rising edge: release the button once a step has read it.
+        # Elevator5 cannot roll back, so this value enters the next step.
+        if self.pressed is not None and self.fmu_ns > self.pressed[1]:
+            self.fmu_inputs[self.pressed[0]] = False
+            self.pressed = None
+        return True
+    =}
+
+    reaction(shutdown){=
+        assert not self.rejected, f"{self.name} got a task while busy: {self.rejected}"
+        floors = [to for _, to in self.calls]
+        assert all(frm == prev for (frm, _), prev in zip(self.calls, [0] + floors)), \
+            f"{self.name} did not reach each floor before the next call: {self.calls}"
+    =}
+}
+
+main reactor{
+    s = new Scheduler(name="scheduler", update_interval = 100 ms)
+    link = new FrostLink(name="frost_link", width=3)
+    machine_1 = new Machine(name="machine_1", update_interval = 100 ms)
+    machine_2 = new Machine(name="machine_2", update_interval = 100 ms)
+
+    s.channel_out, machine_1.channel_out, machine_2.channel_out -> link.channel_in after 0
+    link.channel_out -> s.channel_in, machine_1.channel_in, machine_2.channel_in
+}

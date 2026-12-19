@@ -1,0 +1,123 @@
+target Python{
+    fast: true,
+    timeout: 20 sec
+}
+
+import FrostScheduler from "../../src/lib/scheduler/FrostScheduler.lf"
+import FrostLink from "../../src/lib/FrostLink.lf"
+import FrostReactor from "../../src/lib/FrostReactor.lf"
+import FrostFmuNode from "../../src/lib/simulation/FrostFmuNode.lf"
+
+preamble{=
+    from frost import *
+    from frost_planner.core.base import TaskStatus
+    from frost_planner.generator.instance_generator import load_instance_from_json
+    from frost_planner.solver.dummy_solver import DummySolver
+    from frost_planner.executor.static_executor import StaticExecutor
+
+    TIMEOUT_NS = 20 * 10**9
+    # machine_2 stops at 5 s (stop_time in YAML), while its first task is still running.
+    STOP_NS = 5 * 10**9
+=}
+
+# Pins the current behaviour when the FMU of a machine stops mid-task: Busy stays True, the
+# scheduler waits forever for Busy == False and only the LF timeout ends the run. The task on
+# the stopped machine never completes, the one on machine_1 does, and StartTask3, which depends
+# on both, never starts.
+reactor Scheduler extends FrostScheduler{
+    state started = {=[]=}  # [scheduled task, start ns, end ns]
+
+    reaction(start_tasks){=
+        now = lf.time.logical_elapsed()
+        self.started.extend([task, now, None] for task, _ in start_tasks.value)
+    =}
+
+    reaction(response_messages){=
+        active = [id(task) for task in self._active_tasks.values()]
+        for row in self.started:
+            if row[2] is None and id(row[0]) not in active:
+                row[2] = lf.time.logical_elapsed()
+    =}
+
+    reaction(shutdown){=
+        assert lf.time.logical_elapsed() == TIMEOUT_NS, \
+            f"the run must end at the LF timeout, not at {lf.time.logical_elapsed()} ns"
+        rows = [(task.task.name, task.machine.name, end_ns) for task, _, end_ns in self.started]
+        self.logger.info(f"started tasks (name, machine, end ns): {rows}")
+
+        stuck = [name for name, machine, end_ns in rows if machine == "machine_2"]
+        assert len(stuck) == 1, f"machine_2 must get exactly one task: {rows}"
+        assert all(end_ns is None for _, machine, end_ns in rows if machine == "machine_2"), \
+            f"the task on the stopped machine must never complete: {rows}"
+        assert all(end_ns is not None for _, machine, end_ns in rows if machine == "machine_1"), \
+            f"the task on machine_1 must complete: {rows}"
+        assert "StartTask3" not in [name for name, _, _ in rows], \
+            f"StartTask3 depends on the stuck task and must never start: {rows}"
+        assert not self.are_all_tasks_completed(), "the schedule must not complete"
+    =}
+}
+
+# Elevator5 behind GoToFloor, as in TestSchedulerFmu.
+reactor Machine extends FrostReactor, FrostFmuNode{
+    state pressed = {=None=}
+    state calls = {=[]=}
+
+    method go_to_floor(floor){=
+        node = self.data_model.get_node
+        assert not node("/Machine/Busy").read() and self.pressed is None, f"{self.name} got a task while busy"
+        self.calls.append(int(floor))
+        button = f"call_{int(floor)}"
+        self.fmu_inputs[button] = True
+        self.input_written = True
+        self.pressed = (button, lf.time.logical_elapsed())
+        return True
+    =}
+
+    reaction(startup){=
+        self.data_model.get_node("/Machine/GoToFloor").callback = self.go_to_floor
+    =}
+
+    reaction(request_messages) -> tick{=
+        self._external_trigger(tick)
+    =}
+
+    method _bind_inputs(){=
+        pass
+    =}
+
+    method _commit(){=
+        values = self._get_outputs()
+        node = self.data_model.get_node
+        busy = bool(values["moving"] or values["door_open"])
+        if busy != node("/Machine/Busy").read():
+            node("/Machine/Busy").write(busy)
+        floor = int(values["current_floor"])
+        if floor >= 0 and floor != node("/Machine/Floor").read():
+            node("/Machine/Floor").write(floor)
+        if self.pressed is not None and self.fmu_ns > self.pressed[1]:
+            self.fmu_inputs[self.pressed[0]] = False
+            self.pressed = None
+        return True
+    =}
+}
+
+# Checked before the shutdown of FrostFmuBase closes the model: only the data model is read.
+reactor StoppedMachine extends Machine{
+    reaction(shutdown){=
+        assert len(self.calls) == 1, f"{self.name} must get one task: {self.calls}"
+        assert self.fmu_ns == STOP_NS, f"{self.name} must stop at {STOP_NS} ns, not {self.fmu_ns} ns"
+        assert self.data_model.get_node("/Machine/Busy").read(), f"{self.name} must stay busy after its FMU stopped"
+        assert self.data_model.get_node("/Machine/Floor").read() != self.calls[0], \
+            f"{self.name} must not reach floor {self.calls[0]}"
+    =}
+}
+
+main reactor{
+    s = new Scheduler(name="scheduler", update_interval = 100 ms)
+    link = new FrostLink(name="frost_link", width=3)
+    machine_1 = new Machine(name="machine_1", update_interval = 100 ms)
+    machine_2 = new StoppedMachine(name="machine_2", update_interval = 100 ms)
+
+    s.channel_out, machine_1.channel_out, machine_2.channel_out -> link.channel_in after 0
+    link.channel_out -> s.channel_in, machine_1.channel_in, machine_2.channel_in
+}

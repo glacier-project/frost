@@ -1,0 +1,48 @@
+name: "machine_2"
+machine_category: "unknown"
+machine_type: "unknown"
+machine_model: "unknown"
+description: "Elevator5 FMU driven by the scheduler"
+root:
+  !!FolderNode
+  name: "Machine"
+  description: ""
+  children:
+    - !!BooleanVariableNode
+      name: "Busy"
+      description: "Cabin moving or doors open; written on change only"
+      initial_value: false
+    - !!NumericalVariableNode
+      name: "Floor"
+      description: "Last floor the cabin reached"
+      initial_value: 0
+    - !!AsyncMethodNode
+      name: "GoToFloor"
+      parameters:
+        - !!NumericalVariableNode
+          name: "floor"
+          measure_unit: "NoneMeasureUnits.NONE"
+      returns:
+        - !!BooleanVariableNode
+          name: "accepted"
+    - !!CompositeMethodNode
+      name: "StartTask1"
+      cfg:
+        - !!CallMethodNode
+          method: "/Machine/GoToFloor"
+          kwargs:
+            floor: 4
+    - !!CompositeMethodNode
+      name: "StartTask2"
+      cfg:
+        - !!CallMethodNode
+          method: "/Machine/GoToFloor"
+          kwargs:
+            floor: 2
+    - !!CompositeMethodNode
+      name: "StartTask3"
+      cfg:
+        - !!CallMethodNode
+          method: "/Machine/GoToFloor"
+          kwargs:
+            floor: 0
